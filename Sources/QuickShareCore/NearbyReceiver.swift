@@ -32,7 +32,18 @@ public final class NearbyReceiver: @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.quicksharemac.receiver", qos: .userInitiated)
     private let deviceName: String
     public private(set) var endpointID: String
+    private let transferLock = NSLock()
+    private var activeTransport: NearbyConnectionTransport?
+    private var userCancelled = false
     public weak var delegate: NearbyReceiverDelegate?
+
+    public func cancelCurrentTransfer() {
+        let transport = transferLock.withLock {
+            userCancelled = true
+            return activeTransport
+        }
+        transport?.close()
+    }
 
     public init(deviceName: String = Host.current().localizedName ?? "MacBook Air") {
         self.deviceName = deviceName
@@ -111,6 +122,10 @@ public final class NearbyReceiver: @unchecked Sendable {
         Task { [weak self] in
             guard let self else { return }
             var transport = NearbyConnectionTransport(connection: connection)
+            self.transferLock.withLock {
+                self.userCancelled = false
+                self.activeTransport = transport
+            }
             let transferID = UUID()
             do {
                 try await transport.start()
@@ -404,6 +419,9 @@ public final class NearbyReceiver: @unchecked Sendable {
                 let disconnect = OfflineFrame(v1: V1Frame(type: .disconnection, disconnection: DisconnectionFrame(requestSafeToDisconnect: true, ackSafeToDisconnect: true)))
                 try? await transport.sendPacket(try ukey.encryptFrame(disconnect))
                 transport.close()
+                self.transferLock.withLock {
+                    self.activeTransport = nil
+                }
                 delegate?.receiverDidFinishTransfer(transferID: transferID, savedURLs: savedURLs, receivedTexts: receivedTexts, error: nil)
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
                     self?.start()
@@ -411,7 +429,12 @@ public final class NearbyReceiver: @unchecked Sendable {
             } catch {
                 qsLog("ERROR in inbound connection: \(error)")
                 transport.close()
-                delegate?.receiverDidFinishTransfer(transferID: transferID, savedURLs: [], receivedTexts: [], error: error.localizedDescription)
+                let cancelled = self.transferLock.withLock {
+                    let c = self.userCancelled
+                    self.activeTransport = nil
+                    return c
+                }
+                delegate?.receiverDidFinishTransfer(transferID: transferID, savedURLs: [], receivedTexts: [], error: cancelled ? "Transfer cancelled" : error.localizedDescription)
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
                     self?.start()
                 }

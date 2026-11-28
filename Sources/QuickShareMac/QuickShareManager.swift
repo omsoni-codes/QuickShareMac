@@ -41,6 +41,10 @@ public final class QuickShareManager: ObservableObject {
     private let sender: NearbySender
     private let pathMonitor = NWPathMonitor(requiredInterfaceType: .wifi)
     private var lastPathStatus: NWPath.Status?
+    private var receiveStartTime: Date?
+    private var receiveTotalBytes: Int64 = 0
+    private var sendStartTime: Date?
+    private var sendTotalBytes: Int64 = 0
 
     public init() {
         self.hotspotSSID = UserDefaults.standard.string(forKey: "hotspotSSID") ?? ""
@@ -114,7 +118,14 @@ public final class QuickShareManager: ObservableObject {
                       let peerID,
                       let peer = self.discoveredPeers.first(where: { $0.id == peerID }) else { return }
                 let urls = paths.map { URL(fileURLWithPath: $0) }
+                self.sendStartTime = Date()
+                self.sendTotalBytes = urls.reduce(0) { $0 + Int64((try? $1.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) }
                 self.sender.sendFiles(urls, to: peer)
+            }
+        }
+        center.addObserver(forName: NSNotification.Name("com.quicksharemac.bridge.cancel"), object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in
+                self?.cancelActiveTransfer()
             }
         }
         center.addObserver(forName: NSNotification.Name("com.quicksharemac.bridge.respondIncoming"), object: nil, queue: .main) { [weak self] notif in
@@ -183,12 +194,24 @@ public final class QuickShareManager: ObservableObject {
         guard !filesToSend.isEmpty else { return }
         sendError = nil
         sendProgress = nil
+        sendStartTime = Date()
+        sendTotalBytes = filesToSend.reduce(0) { $0 + Int64((try? $1.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) }
         sender.sendFiles(filesToSend, to: peer)
+    }
+
+    public func cancelActiveTransfer() {
+        sender.cancelCurrentTransfer()
+        receiver.cancelCurrentTransfer()
+        receiveProgress = nil
+        sendProgress = nil
+        sendStatus = nil
     }
 
     public func acceptPendingRequest() {
         guard let req = pendingRequest else { return }
         receiveProgress = 0.0
+        receiveStartTime = Date()
+        receiveTotalBytes = req.files.reduce(0) { $0 + $1.size }
         req.respond(true)
         pendingRequest = nil
     }
@@ -281,14 +304,37 @@ extension QuickShareManager: NearbyReceiverDelegate {
         }
     }
 
+    private func postProgressToDroplet(progress: Double, label: String, totalBytes: Int64, startTime: Date?) {
+        let clamped = max(0.0, min(1.0, progress))
+        let bytesDone = Double(totalBytes) * clamped
+        let elapsed = startTime.map { Date().timeIntervalSince($0) } ?? 0
+        let bytesPerSecond = (elapsed > 0.15 && bytesDone > 0) ? (bytesDone / elapsed) : 0.0
+        let etaSeconds: Double = (bytesPerSecond > 1024 && totalBytes > 0)
+            ? max(0.0, (Double(totalBytes) - bytesDone) / bytesPerSecond)
+            : -1.0
+
+        DistributedNotificationCenter.default().postNotificationName(
+            NSNotification.Name("com.quicksharemac.bridge.progress"),
+            object: nil,
+            userInfo: [
+                "progress": clamped,
+                "label": label,
+                "bytesPerSecond": bytesPerSecond,
+                "etaSeconds": etaSeconds,
+                "totalBytes": totalBytes
+            ],
+            deliverImmediately: true
+        )
+    }
+
     nonisolated public func receiverDidUpdateProgress(transferID: UUID, progress: Double) {
         Task { @MainActor in
             self.receiveProgress = progress
-            DistributedNotificationCenter.default().postNotificationName(
-                NSNotification.Name("com.quicksharemac.bridge.progress"),
-                object: nil,
-                userInfo: ["progress": progress, "label": "Receiving…"],
-                deliverImmediately: true
+            self.postProgressToDroplet(
+                progress: progress,
+                label: "Receiving…",
+                totalBytes: self.receiveTotalBytes,
+                startTime: self.receiveStartTime
             )
         }
     }
@@ -296,19 +342,27 @@ extension QuickShareManager: NearbyReceiverDelegate {
     nonisolated public func receiverDidFinishTransfer(transferID: UUID, savedURLs: [URL], receivedTexts: [String], error: String?) {
         Task { @MainActor in
             self.receiveProgress = nil
-            if !savedURLs.isEmpty {
+            self.receiveStartTime = nil
+            if let error {
+                DistributedNotificationCenter.default().postNotificationName(
+                    NSNotification.Name("com.quicksharemac.bridge.done"),
+                    object: nil,
+                    userInfo: ["success": false, "message": error],
+                    deliverImmediately: true
+                )
+            } else if !savedURLs.isEmpty {
                 self.lastReceivedFiles = savedURLs
                 DistributedNotificationCenter.default().postNotificationName(
                     NSNotification.Name("com.quicksharemac.bridge.done"),
                     object: nil,
-                    userInfo: ["message": "Saved \(savedURLs.first!.lastPathComponent) to Downloads"],
+                    userInfo: ["success": true, "message": "Saved \(savedURLs.first!.lastPathComponent)"],
                     deliverImmediately: true
                 )
-            } else if let error {
+            } else if !receivedTexts.isEmpty {
                 DistributedNotificationCenter.default().postNotificationName(
                     NSNotification.Name("com.quicksharemac.bridge.done"),
                     object: nil,
-                    userInfo: ["message": "Failed: \(error)"],
+                    userInfo: ["success": true, "message": "Copied text to clipboard"],
                     deliverImmediately: true
                 )
             }
@@ -343,11 +397,14 @@ extension QuickShareManager: NearbySenderDelegate {
             self.sendProgress = progress
             self.sendPinCode = pinCode
             if let progress {
-                DistributedNotificationCenter.default().postNotificationName(
-                    NSNotification.Name("com.quicksharemac.bridge.progress"),
-                    object: nil,
-                    userInfo: ["progress": progress, "label": status],
-                    deliverImmediately: true
+                if self.sendStartTime == nil {
+                    self.sendStartTime = Date()
+                }
+                self.postProgressToDroplet(
+                    progress: progress,
+                    label: status,
+                    totalBytes: self.sendTotalBytes,
+                    startTime: self.sendStartTime
                 )
             }
         }
@@ -355,13 +412,15 @@ extension QuickShareManager: NearbySenderDelegate {
 
     nonisolated public func senderDidFinish(error: String?) {
         Task { @MainActor in
+            self.sendStartTime = nil
             if let error {
                 self.sendError = error
                 self.sendStatus = nil
+                self.sendProgress = nil
                 DistributedNotificationCenter.default().postNotificationName(
                     NSNotification.Name("com.quicksharemac.bridge.done"),
                     object: nil,
-                    userInfo: ["message": "Send failed: \(error)"],
+                    userInfo: ["success": false, "message": error],
                     deliverImmediately: true
                 )
             } else {
@@ -370,7 +429,7 @@ extension QuickShareManager: NearbySenderDelegate {
                 DistributedNotificationCenter.default().postNotificationName(
                     NSNotification.Name("com.quicksharemac.bridge.done"),
                     object: nil,
-                    userInfo: ["message": "Sent to Android"],
+                    userInfo: ["success": true, "message": "Sent to Android"],
                     deliverImmediately: true
                 )
             }

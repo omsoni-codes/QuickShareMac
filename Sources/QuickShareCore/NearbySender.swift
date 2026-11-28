@@ -33,7 +33,20 @@ public final class NearbySender: @unchecked Sendable {
     private let localEndpointID: String
     public var excludedEndpointIDProvider: (@Sendable () -> String)?
     private var peersByID: [String: DiscoveredPeer] = [:]
+    private let transferLock = NSLock()
+    private var activeTransport: NearbyConnectionTransport?
+    private var activeSendTask: Task<Void, Never>?
+    private var userCancelled = false
     public weak var delegate: NearbySenderDelegate?
+
+    public func cancelCurrentTransfer() {
+        let (task, transport) = transferLock.withLock {
+            userCancelled = true
+            return (activeSendTask, activeTransport)
+        }
+        task?.cancel()
+        transport?.close()
+    }
 
     public init(deviceName: String = Host.current().localizedName ?? "MacBook Air") {
         self.deviceName = deviceName
@@ -100,7 +113,8 @@ public final class NearbySender: @unchecked Sendable {
 
     public func sendFiles(_ fileURLs: [URL], to peer: DiscoveredPeer) {
         qsLog("Starting sendFiles (\(fileURLs.count) files) to \(peer.name) [\(peer.endpointID)]")
-        Task {
+        let task = Task { [weak self] in
+            guard let self else { return }
             let tcpOptions = NWProtocolTCP.Options()
             tcpOptions.noDelay = true
             let params = NWParameters(tls: nil, tcp: tcpOptions)
@@ -108,6 +122,10 @@ public final class NearbySender: @unchecked Sendable {
             params.serviceClass = .responsiveData
             let connection = NWConnection(to: peer.endpoint, using: params)
             let transport = NearbyConnectionTransport(connection: connection)
+            self.transferLock.withLock {
+                self.userCancelled = false
+                self.activeTransport = transport
+            }
 
             do {
                 delegate?.senderDidUpdateStatus("Connecting to \(peer.name)…", progress: nil, pinCode: nil)
@@ -337,13 +355,26 @@ public final class NearbySender: @unchecked Sendable {
                 let disconnect = OfflineFrame(v1: V1Frame(type: .disconnection, disconnection: DisconnectionFrame(requestSafeToDisconnect: true, ackSafeToDisconnect: false)))
                 try? await transport.sendPacket(try ukey.encryptFrame(disconnect))
                 transport.close()
+                self.transferLock.withLock {
+                    self.activeTransport = nil
+                    self.activeSendTask = nil
+                }
                 qsLog("Transfer completed successfully")
                 delegate?.senderDidFinish(error: nil)
             } catch {
                 qsLog("ERROR: \(error)")
                 transport.close()
-                delegate?.senderDidFinish(error: error.localizedDescription)
+                let cancelled = self.transferLock.withLock {
+                    let c = self.userCancelled
+                    self.activeTransport = nil
+                    self.activeSendTask = nil
+                    return c
+                }
+                delegate?.senderDidFinish(error: cancelled ? "Transfer cancelled" : error.localizedDescription)
             }
+        }
+        transferLock.withLock {
+            activeSendTask = task
         }
     }
 
